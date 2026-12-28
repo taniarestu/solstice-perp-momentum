@@ -9,7 +9,11 @@ tagged client_order_id=mf1.<commit8>.<n>.
 
 Risk frame (MPPM gamma=10 punishes big down days):
   - gross target 250% of equity across the 4-5 strongest trends,
-    per-symbol cap 90% of equity, per-order tranche cap 25% of equity
+    per-symbol cap 90% of equity, per-order tranche cap min(25% of
+    equity, $24,000); sell quantities are floored to the instrument
+    qty increment (live /v1/instruments, static fallback), and closing
+    a position is split into $24,000 tranches with the final piece
+    sent at the exact held quantity
   - daily UTC lock: +3% day -> flatten and stop for the day
   - trailing lock: peak >= +2% then give back 0.8 points -> flatten
   - hard stop: -2.5% day -> flatten and stop for the day
@@ -55,6 +59,10 @@ MAX_SYMBOLS = 5
 MIN_SYMBOLS = 4
 PER_SYMBOL_CAP = 0.90                                          # fraction of equity (<< 3x)
 TRANCHE_CAP = 0.25                                             # fraction of equity per order
+TRANCHE_MAX_USD = 24_000.0                                     # hard per-order cap (size_cap)
+# Fallback qty increments if /v1/instruments is unavailable or silent.
+FALLBACK_INCREMENTS = {"BTC": 0.00001, "ETH": 0.0001, "SOL": 0.01, "DOGE": 1.0,
+                       "HYPE": 0.01, "NEAR": 0.1, "UNI": 0.1, "XRP": 1.0, "ZEC": 0.01}
 MIN_SCORE = 0.35                                               # |z| needed to enter
 FLIP_SCORE = 0.60                                              # opposite |z| forces early rotation
 FUNDING_EXTREME = 0.0005                                       # 0.05%/hour against us
@@ -170,6 +178,62 @@ def day_action(day_pct, peak_pct):
     return None
 
 
+# ---------- tranche / increment sizing ----------
+
+def tranche_usd(equity):
+    """Per-order cap: 25% of equity, never above the $24,000 size cap."""
+    return min(equity * TRANCHE_CAP, TRANCHE_MAX_USD)
+
+
+def floor_to_increment(qty, increment):
+    """Largest multiple of increment that does not exceed qty."""
+    if not increment or increment <= 0:
+        return qty
+    return math.floor(qty / increment + 1e-7) * increment
+
+
+def sell_qty_for_notional(notional, price, increment):
+    """Sell qty for a notional, floored to the qty increment."""
+    if price <= 0:
+        return 0.0
+    return floor_to_increment(notional / price, increment)
+
+
+def parse_instruments(payload):
+    """Map our perp symbols to qty increments from /v1/instruments.
+
+    Accepts a bare list or an items/instruments/data wrapper; the
+    increment may arrive as increment, step, or qty_increment.
+    """
+    items = payload
+    if isinstance(payload, dict):
+        for field in ("items", "instruments", "data", "results"):
+            if isinstance(payload.get(field), list):
+                items = payload[field]
+                break
+        else:
+            items = []
+    out = {}
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        symbol = str(item.get("symbol") or item.get("name") or item.get("id") or "")
+        if symbol in BASES:
+            symbol = f"{symbol}-PERP.HYPERLIQUID"
+        if symbol not in SYMBOLS:
+            continue
+        for field in ("increment", "step", "qty_increment",
+                      "quantity_increment", "step_size", "lot_size"):
+            try:
+                value = float(item.get(field))
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                out[symbol] = value
+                break
+    return out
+
+
 # ---------- persistent state ----------
 
 def load_state():
@@ -199,10 +263,26 @@ class Desk:
         if not key:
             raise SystemExit("no API key: set CT_API_KEY or PREDICTED_KEY_FILE")
         self._key = key  # never logged
+        self.increments = {f"{b}-PERP.HYPERLIQUID": FALLBACK_INCREMENTS[b] for b in BASES}
+        self.fetch_increments()
 
     def _call(self, path, payload=None):
         return http_json(API_BASE.rstrip("/") + path, payload,
                          headers={"authorization": f"Bearer {self._key}"}, timeout=30)
+
+    def fetch_increments(self):
+        """Live qty increments; static fallback stays where the API is silent."""
+        try:
+            live = parse_instruments(self._call("/v1/instruments?asset_class=crypto"))
+        except Exception as err:  # fallback table already loaded
+            log(f"instruments fetch failed, using fallback increments: {err}")
+            return
+        self.increments.update(live)
+        log("qty increments " + " ".join(
+            f"{s.split('-')[0]}:{self.increments[s]:g}" for s in SYMBOLS))
+
+    def increment(self, symbol):
+        return self.increments.get(symbol) or FALLBACK_INCREMENTS[symbol.split("-")[0]]
 
     def equity(self):
         return float(self._call("/v1/account").get("equity") or 0)
@@ -221,7 +301,7 @@ class Desk:
         body = {"client_order_id": cid, "symbol": symbol, "asset_class": "crypto",
                 "side": side, "type": "market", "time_in_force": "gtc"}
         if side == "buy":
-            body["notional"] = f"{notional:.2f}"
+            body["notional"] = f"{min(notional, TRANCHE_MAX_USD):.2f}"
         else:
             body["qty"] = qty_text
         last_err = None
@@ -253,23 +333,37 @@ class Desk:
 
 
 def qty_text(qty):
-    return f"{qty:.6f}".rstrip("0").rstrip(".") or "0"
+    return f"{qty:.10f}".rstrip("0").rstrip(".") or "0"
+
+
+def close_sell_qty_text(qty, qty_raw, price, increment, cap=TRANCHE_MAX_USD):
+    """One closing tranche for a long: $cap floored to increment, or the
+    exact held qty once the remainder fits in a single tranche."""
+    if qty * price <= cap:
+        return qty_raw.lstrip("-")
+    return qty_text(sell_qty_for_notional(cap, price, increment))
 
 
 def flatten(desk, prices):
-    for _ in range(3):
+    # Enough rounds for a 90%-of-equity position at $24,000 per order;
+    # each round re-reads positions, so tranches follow confirmed fills.
+    for _ in range(12):
         pos = desk.positions()
         if not pos:
             log("flat confirmed")
             return True
         for sym, (qty, qty_raw) in pos.items():
             price = prices.get(sym.split("-")[0])
+            if not price:
+                log(f"flatten {sym}: no price, tranche deferred")
+                continue
             if qty > 0:
-                desk.order(sym, "sell", qty_text=qty_raw.lstrip("-"))  # exact held qty
-            elif price:
-                desk.order(sym, "buy", notional=abs(qty) * price)      # cover short
+                desk.order(sym, "sell", qty_text=close_sell_qty_text(
+                    qty, qty_raw, price, desk.increment(sym)))
+            else:
+                desk.order(sym, "buy", notional=min(abs(qty) * price, TRANCHE_MAX_USD))
         time.sleep(3)
-    log("flatten incomplete after 3 rounds")
+    log("flatten incomplete after 12 rounds")
     return False
 
 
@@ -279,17 +373,22 @@ def move_toward(desk, sym, target, qty, qty_raw, price, equity):
     delta = target - current
     if abs(delta) < max(equity * 0.04, 250) and not (target == 0 and qty != 0):
         return
-    tranche = equity * TRANCHE_CAP
+    tranche = tranche_usd(equity)
     if qty != 0 and target != 0 and (qty > 0) != (target > 0):
-        target = 0.0  # flip: close fully first, open the other side next cycle
+        target = 0.0  # flip: close first (in tranches), open the other side later
         delta = -current
-    if delta > 0:  # buy: open/add long, or cover short
+    if delta > 0:  # buy: open/add long, or cover short (one tranche)
         desk.order(sym, "buy", notional=min(delta, tranche))
     elif delta < 0:  # sell: open/add short, or reduce/close long
         if target == 0 and qty > 0:
-            desk.order(sym, "sell", qty_text=qty_raw.lstrip("-"))
+            text = close_sell_qty_text(qty, qty_raw, price, desk.increment(sym), tranche)
         else:
-            desk.order(sym, "sell", qty_text=qty_text(min(abs(delta), tranche) / price))
+            text = qty_text(sell_qty_for_notional(
+                min(abs(delta), tranche), price, desk.increment(sym)))
+        if float(text) <= 0:
+            log(f"sell {sym} skipped: tranche below one qty increment")
+            return
+        desk.order(sym, "sell", qty_text=text)
 
 
 # ---------- market snapshot (cached candles/funding) ----------
@@ -381,7 +480,7 @@ def dry_run():
     print("plan: " + ", ".join(f"{s} {'LONG' if v > 0 else 'SHORT'} ${abs(v):,.0f}"
                                for s, v in targets.items()))
     print(f"gross ${gross:,.0f} = {gross / equity * 100:.0f}% of equity, "
-          f"first tranche per symbol capped at ${equity * TRANCHE_CAP:,.0f}")
+          f"first tranche per symbol capped at ${tranche_usd(equity):,.0f}")
 
 
 def selftest():
@@ -402,7 +501,36 @@ def selftest():
     assert day_action(3.0, 3.0) == "lock" and day_action(-2.5, 0) == "stop"
     assert day_action(1.2, 2.0) == "trail" and day_action(1.5, 2.0) is None
     assert day_action(0.5, 1.0) is None and qty_text(1.500000) == "1.5"
-    print("selftest OK: score, sizing, funding cut, lock/stop/trailing")
+    # tranche cap: 25% of equity, hard-capped at $24,000
+    assert tranche_usd(100_000) == 24_000 and tranche_usd(50_000) == 12_500
+    # sell qty floored to increment (the live rejections: DOGE/XRP 1,
+    # HYPE 0.01, NEAR 0.1), never above the tranche notional
+    assert sell_qty_for_notional(24_000, 0.1234, 1.0) == 194_489
+    assert qty_text(sell_qty_for_notional(24_000, 2.3456, 1.0)) == "10231"
+    assert qty_text(sell_qty_for_notional(24_000, 35.678, 0.01)) == "672.68"
+    assert qty_text(sell_qty_for_notional(24_000, 1.2345, 0.1)) == "19441"
+    assert qty_text(sell_qty_for_notional(24_000, 90_000, 0.00001)) == "0.26666"
+    for price, inc in [(0.1234, 1.0), (35.678, 0.01), (90_000, 0.00001), (3_000, 0.0001)]:
+        q = sell_qty_for_notional(24_000, price, inc)
+        assert q * price <= 24_000 and abs(q / inc - round(q / inc)) < 1e-6
+    assert sell_qty_for_notional(100, 90_000, 0.01) == 0  # below one increment
+    # closing a long: $24,000 tranches, final piece exact held qty
+    assert close_sell_qty_text(1.0, "1", 90_000, 0.00001) == "0.26666"
+    assert close_sell_qty_text(0.2, "0.2", 90_000, 0.00001) == "0.2"
+    assert close_sell_qty_text(500_000, "500000", 0.1234, 1.0) == "194489"
+    # instruments parsing: wrapper + increment/step/qty_increment fields
+    parsed = parse_instruments({"items": [
+        {"symbol": "DOGE-PERP.HYPERLIQUID", "increment": "1"},
+        {"symbol": "HYPE-PERP.HYPERLIQUID", "step": 0.01},
+        {"symbol": "NEAR-PERP.HYPERLIQUID", "qty_increment": "0.1"},
+        {"symbol": "BTC-PERP.HYPERLIQUID", "increment": 0},
+        {"symbol": "OTHER-PERP.HYPERLIQUID", "increment": 1}]})
+    assert parsed == {"DOGE-PERP.HYPERLIQUID": 1.0, "HYPE-PERP.HYPERLIQUID": 0.01,
+                      "NEAR-PERP.HYPERLIQUID": 0.1}
+    assert parse_instruments([{"symbol": "XRP", "step": "1"}]) == {"XRP-PERP.HYPERLIQUID": 1.0}
+    assert parse_instruments({"nope": []}) == {}
+    print("selftest OK: score, sizing, funding cut, lock/stop/trailing, "
+          "tranche cap, increment rounding, closing tranches, instruments parse")
 
 
 def main():
